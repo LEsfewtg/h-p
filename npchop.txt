@@ -1,0 +1,266 @@
+--// COMBO: NPC ESP (Auto Detect) + Auto Hop Near "Fossil Expert" (<= 1m)
+
+repeat task.wait() until game:IsLoaded()
+
+-- SERVICES
+local Players = game:GetService("Players")
+local UIS     = game:GetService("UserInputService")
+local S_T     = game:GetService("TeleportService")
+local S_H     = game:GetService("HttpService")
+
+local LP = Players.LocalPlayer
+local G  = (getgenv and getgenv()) or _G
+
+--========================================================
+-- SETTINGS
+--========================================================
+-- NPC ESP
+G.NpcESP = true
+G.NpcESP_Update = 0.25
+G.NpcESP_TextSize = 22
+G.NpcESP_TextColor = Color3.fromRGB(7, 236, 240)
+G.NpcESP_Offset = Vector3.new(0, 2.5, 0)
+local TOGGLE_KEY = Enum.KeyCode.RightShift
+
+-- Auto Hop near Fossil Expert
+G.AutoHopNearFossil = true
+G.FossilNpcName = "Fossil Expert"
+G.FossilNearDistance = 1      -- 1 stud ~ 1m
+G.HopCooldown = 6             -- giây, tránh spam
+G.HopPlaceId = game.PlaceId   -- đổi nếu bạn muốn hop sang place khác
+
+--========================================================
+-- HELPERS
+--========================================================
+local function getHRP()
+    local char = LP.Character
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getModelPart(model)
+    if not model or not model:IsA("Model") then return nil end
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    if hrp and hrp:IsA("BasePart") then return hrp end
+    if model.PrimaryPart and model.PrimaryPart:IsA("BasePart") then return model.PrimaryPart end
+    local head = model:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then return head end
+    for _, ch in ipairs(model:GetChildren()) do
+        if ch:IsA("BasePart") then return ch end
+    end
+    return nil
+end
+
+--========================================================
+-- NPC ESP (Auto Detect)
+--========================================================
+local function isNPC(model)
+    if not model or not model:IsA("Model") then return false end
+    if Players:GetPlayerFromCharacter(model) then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    return (hum ~= nil and hrp ~= nil)
+end
+
+local function makeESP(model)
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local bb = model:FindFirstChild("NpcEspes")
+    if not bb then
+        bb = Instance.new("BillboardGui")
+        bb.Name = "NpcEspes"
+        bb.AlwaysOnTop = true
+        bb.LightInfluence = 0
+        bb.Size = UDim2.new(0, 220, 0, 40)
+        bb.StudsOffset = G.NpcESP_Offset or Vector3.new(0, 2.5, 0)
+        bb.Adornee = hrp
+        bb.Parent = model
+
+        local txt = Instance.new("TextLabel")
+        txt.Name = "TextLabel"
+        txt.BackgroundTransparency = 1
+        txt.Size = UDim2.new(1, 0, 1, 0)
+        txt.Font = Enum.Font.GothamBold
+        txt.TextSize = G.NpcESP_TextSize or 22
+        txt.TextColor3 = G.NpcESP_TextColor or Color3.fromRGB(7, 236, 240)
+        txt.TextStrokeTransparency = 0.25
+        txt.Parent = bb
+    end
+end
+
+local function removeESP(model)
+    local bb = model:FindFirstChild("NpcEspes")
+    if bb then bb:Destroy() end
+end
+
+--========================================================
+-- AUTO FIND "Fossil Expert"
+--========================================================
+local function findFossilExpert()
+    -- ưu tiên workspace.NPCs nếu có
+    local npcs = workspace:FindFirstChild("NPCs")
+    if npcs then
+        local m = npcs:FindFirstChild(G.FossilNpcName)
+        if m and m:IsA("Model") then return m end
+    end
+    -- fallback: dò toàn workspace
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("Model") and obj.Name == G.FossilNpcName then
+            return obj
+        end
+    end
+    return nil
+end
+
+local function isNearFossilExpert()
+    local pHRP = getHRP()
+    if not pHRP then return false end
+
+    local npc = findFossilExpert()
+    if not npc then return false end
+
+    local npcPart = getModelPart(npc)
+    if not npcPart then return false end
+
+    local dis = (pHRP.Position - npcPart.Position).Magnitude
+    return dis <= (G.FossilNearDistance or 1), dis
+end
+
+--========================================================
+-- SERVER HOP MODULE (y như bạn, thêm gọi khi gần Fossil)
+--========================================================
+local AllIDs = {}
+local foundAnything = ""
+local actualHour = os.date("!*t").hour
+
+pcall(function()
+    AllIDs = S_H:JSONDecode(readfile("server-hop-temp.json"))
+end)
+
+if type(AllIDs) ~= "table" or #AllIDs == 0 then
+    AllIDs = { actualHour }
+    pcall(function()
+        writefile("server-hop-temp.json", S_H:JSONEncode(AllIDs))
+    end)
+end
+
+local function TPReturner(placeId)
+    local Site
+    if foundAnything == "" then
+        Site = S_H:JSONDecode(game:HttpGet(
+            'https://games.roblox.com/v1/games/' .. placeId .. '/servers/Public?sortOrder=Asc&limit=100'
+        ))
+    else
+        Site = S_H:JSONDecode(game:HttpGet(
+            'https://games.roblox.com/v1/games/' .. placeId .. '/servers/Public?sortOrder=Asc&limit=100&cursor=' .. foundAnything
+        ))
+    end
+
+    if Site.nextPageCursor and Site.nextPageCursor ~= "null" and Site.nextPageCursor ~= nil then
+        foundAnything = Site.nextPageCursor
+    end
+
+    local num = 0
+    for _, v in pairs(Site.data or {}) do
+        local Possible = true
+        local ID = tostring(v.id)
+
+        if tonumber(v.maxPlayers) > tonumber(v.playing) then
+            for _, Existing in pairs(AllIDs) do
+                if num ~= 0 then
+                    if ID == tostring(Existing) then
+                        Possible = false
+                    end
+                else
+                    if tonumber(actualHour) ~= tonumber(Existing) then
+                        pcall(function()
+                            delfile("server-hop-temp.json")
+                        end)
+                        AllIDs = { actualHour }
+                    end
+                end
+                num = num + 1
+            end
+
+            if Possible then
+                table.insert(AllIDs, ID)
+                task.wait()
+
+                pcall(function()
+                    writefile("server-hop-temp.json", S_H:JSONEncode(AllIDs))
+                    task.wait()
+                    S_T:TeleportToPlaceInstance(placeId, ID, LP)
+                end)
+
+                task.wait(4)
+            end
+        end
+    end
+end
+
+local function HopOnce(placeId)
+    TPReturner(placeId)
+    if foundAnything ~= "" then
+        TPReturner(placeId)
+    end
+end
+
+--========================================================
+-- TOGGLE KEY
+--========================================================
+UIS.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == TOGGLE_KEY then
+        G.NpcESP = not G.NpcESP
+        warn("[NpcESP] =", G.NpcESP)
+    end
+end)
+
+warn("[Combo] Loaded. RightShift bật/tắt NPC ESP. AutoHopNearFossil =", G.AutoHopNearFossil)
+
+--========================================================
+-- MAIN LOOP (ESP + AutoHop)
+--========================================================
+task.spawn(function()
+    local lastHop = 0
+
+    while task.wait(G.NpcESP_Update or 0.25) do
+        pcall(function()
+            local pHRP = getHRP()
+            if not pHRP then return end
+
+            -- 1) NPC ESP
+            for _, obj in ipairs(workspace:GetDescendants()) do
+                if obj:IsA("Model") and isNPC(obj) then
+                    if G.NpcESP then
+                        makeESP(obj)
+                        local bb = obj:FindFirstChild("NpcEspes")
+                        local hrp = obj:FindFirstChild("HumanoidRootPart")
+                        if bb and hrp then
+                            local txt = bb:FindFirstChild("TextLabel")
+                            if txt then
+                                local dis = math.floor((pHRP.Position - hrp.Position).Magnitude)
+                                txt.Text = obj.Name .. " - " .. dis .. "m"
+                            end
+                        end
+                    else
+                        removeESP(obj)
+                    end
+                end
+            end
+
+            -- 2) Auto Hop khi đứng gần Fossil Expert
+            if G.AutoHopNearFossil then
+                local near, dist = isNearFossilExpert()
+                if near then
+                    if (tick() - lastHop) >= (G.HopCooldown or 6) then
+                        lastHop = tick()
+                        warn(("[AutoHop] Near %s (%.2fm) -> HOP"):format(G.FossilNpcName, dist or 0))
+                        HopOnce(G.HopPlaceId or game.PlaceId)
+                    end
+                end
+            end
+        end)
+    end
+end)
